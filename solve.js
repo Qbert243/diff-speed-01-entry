@@ -12,10 +12,15 @@
 //     that ends its text without a newline written with one plus a "%" line after it.
 //
 // Where this implementation wins its time: lines are interned to small integers once (a Map), so every
-// equality the search asks about is an integer compare; the search itself runs on Int32Arrays (one row per
-// d, storing furthest-x plus one, so a zero-filled row needs no initialisation pass and 0 reads as "no
-// path"); and the winning path is recovered by replaying the same choice rule backwards over the stored
-// rows, so no per-step objects or linked lists are ever built.
+// equality the search asks about is an integer compare; the search runs on padded Int32Array rows (row d
+// holds diagonal k = j - d at slot j + 2, so both parents of a cell are the two reads prev[j] and
+// prev[j + 2] and the edge diagonals read padding zeros instead of branching); values are stored as x + 1
+// so a zero-filled row needs no initialisation pass and 0 reads as "no path"; the insertion candidate's
+// validity folds into one per-row constant (limIns); and the winning path is recovered by replaying the
+// same choice rule backwards over the stored rows, so no per-step objects are ever built. If a middle's
+// edit count ever grows past the point where keeping every row is reasonable (far outside this task's
+// generator regime), the search restarts in a checkpointed mode that stores one row in 64 and recomputes
+// each 64-row segment while walking back: same path, bounded memory.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -24,11 +29,14 @@ const KEEP = 0;
 const DEL = 1;
 const INS = 2;
 
+/** Past this many edits, keeping every frontier row costs more memory than the checkpointed mode. */
+const STORE_ALL_MAX_D = 10000;
+const CHECKPOINT_EVERY = 64;
+
 /**
  * A text cut on "\n": the parts, how many of them are lines, and whether the last line is bare (ends its
  * text with no newline). Every line but a bare last one carries a "\n"; the empty text has no lines, and
- * "\n" has one, an empty line. Line contents are the parts themselves: interning and the patch both work
- * from them, so no per-line strings are ever built outside the hunks.
+ * "\n" has one, an empty line.
  */
 function cut(text) {
   const parts = text.split('\n');
@@ -45,14 +53,16 @@ function internIds(cutA, cutB) {
   const table = new Map();
   const fill = (cut) => {
     const ids = new Int32Array(cut.count);
+    const parts = cut.parts;
+    const lastBare = cut.bare ? cut.count - 1 : -1;
     for (let i = 0; i < cut.count; i++) {
-      const s = cut.parts[i];
+      const s = parts[i];
       let id = table.get(s);
       if (id === undefined) {
         id = table.size;
         table.set(s, id);
       }
-      ids[i] = cut.bare && i === cut.count - 1 ? ~id : id;
+      ids[i] = i === lastBare ? ~id : id;
     }
     return ids;
   };
@@ -60,81 +70,74 @@ function internIds(cutA, cutB) {
 }
 
 /**
- * The edit runs of the middle slices a[aLo, aHi) into b[bLo, bHi), appended to kinds/counts as
- * (kind, count) pairs with consecutive equal kinds merged. Positions inside are counts of consumed
- * lines: x old lines and y = x - k new lines on diagonal k.
+ * One step of the greedy search: row d of the frontier, from row d - 1 (`prev`, slot layout as below).
+ * A row for edit count d holds, at slot j + 2 for j = k + d in 0..2d, the furthest x a path of d edits
+ * reaches on diagonal k, stored as x + 1; 0 means no path reaches that diagonal. The two padding slots at
+ * each end stay 0, so the parents of an edge diagonal read as "no path" without a branch: the deletion
+ * parent of the cell at j is prev[j] (diagonal k - 1 of row d - 1) and its insertion parent is
+ * prev[j + 2] (diagonal k + 1). Returns the row, and the j at which the path reached both ends, or -1.
  */
-function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
-  const oldLen = aHi - aLo;
-  const newLen = bHi - bLo;
+function forwardRow(a, aLo, oldLen, b, bLo, newLen, prev, d, cur) {
+  const twoD = 2 * d;
+  // The insertion parent sits on diagonal k + 1 with x = addV - 1 and y = x - (k + 1); it competes only
+  // when y < newLen, which with k = j - d folds into the per-row constant: addV - j < limIns.
+  const limIns = newLen - d + 2;
+  let winJ = -1;
+  for (let j = 0; j <= twoD; j += 2) {
+    const remV = prev[j];
+    const addV = prev[j + 2];
+    // The deletion's stored value after its step is remV + 1; the insertion's is addV. The reference's
+    // tie-break (the deletion when both reach the same point) is: the insertion must be strictly
+    // further to win, so it replaces the deletion's mark only when addV > remV + 1.
+    let best = 0;
+    if (remV !== 0 && remV <= oldLen) best = remV + 1;
+    if (addV !== 0 && addV - j < limIns && addV > best) best = addV;
+    if (best === 0) continue;
+    let nx = best - 1;
+    let ny = nx - j + d;
+    let ai = aLo + nx;
+    let bi = bLo + ny;
+    while (nx < oldLen && ny < newLen && a[ai] === b[bi]) {
+      nx++;
+      ny++;
+      ai++;
+      bi++;
+    }
+    cur[j + 2] = nx + 1;
+    if (nx >= oldLen && ny >= newLen) {
+      winJ = j;
+      break;
+    }
+  }
+  return winJ;
+}
 
-  // rows[d] holds, for each diagonal k of that d (index k + d), the furthest x a path of d edits reaches,
-  // stored as x + 1; 0 means no path reaches that diagonal. A fresh Int32Array is all zeros, which is
-  // exactly "no path anywhere", so rows cost no filling.
-  const rows = [];
-
-  // d = 0: the opening snake from the first lines.
+/** The d = 0 row: the opening snake from the first lines, and whether it already reaches both ends. */
+function firstRow(a, aLo, oldLen, b, bLo, newLen) {
   let x = 0;
-  while (x < oldLen && x < newLen && a[aLo + x] === b[bLo + x]) x++;
-  const row0 = new Int32Array(1);
-  row0[0] = x + 1;
-  rows.push(row0);
-  if (x >= oldLen && x >= newLen) {
-    if (x > 0) {
-      kinds.push(KEEP);
-      counts.push(x);
-    }
-    return;
-  }
+  const minLen = oldLen < newLen ? oldLen : newLen;
+  while (x < minLen && a[aLo + x] === b[bLo + x]) x++;
+  const row0 = new Int32Array(5);
+  row0[2] = x + 1;
+  return { row0, done: x >= oldLen && x >= newLen, snake: x };
+}
 
-  // The greedy search. A deletion extends the path on diagonal k - 1 by one old line; an insertion
-  // extends the path on diagonal k + 1 by one new line (x unchanged). The candidate reaching further
-  // into the old text wins, the deletion on a tie; a candidate that would move past either text's end
-  // (or whose diagonal holds no path) does not compete.
-  let winD = -1;
-  let winK = 0;
-  for (let d = 1; winD < 0; d++) {
-    const prev = rows[d - 1];
-    const cur = new Int32Array(2 * d + 1);
-    rows.push(cur);
-    for (let k = -d; k <= d; k += 2) {
-      const remV = k > -d ? prev[k + d - 2] : 0; // path on k - 1, as x + 1
-      const addV = k < d ? prev[k + d] : 0; // path on k + 1, as x + 1
-      const canDel = remV !== 0 && remV - 1 < oldLen;
-      const canIns = addV !== 0 && addV - 1 - (k + 1) < newLen;
-      if (!canDel && !canIns) continue;
-      const byDel = canDel ? remV - 1 : -2; // x the deletion's path sits on, before its step
-      const byIns = canIns ? addV - 2 : -2; // x the insertion's path sits on
-      let nx = byDel >= byIns ? remV : addV - 1; // after the step: deletion lands on remV, insertion on addV - 1
-      let ny = nx - k;
-      let ai = aLo + nx;
-      let bi = bLo + ny;
-      while (nx < oldLen && ny < newLen && a[ai] === b[bi]) {
-        nx++;
-        ny++;
-        ai++;
-        bi++;
-      }
-      cur[k + d] = nx + 1;
-      if (nx >= oldLen && ny >= newLen) {
-        winD = d;
-        winK = k;
-        break;
-      }
-    }
-  }
-
-  // Walk the win back: at each d, replay the same choice rule over row d - 1 to learn which move the
-  // winning path made; the snake it then followed is the gap between its landing x and the move's end.
-  // Segments come out last-first and are merged into runs as they are reversed.
+/**
+ * Walk the winning path back over rows held by `rowAt(d)` (the stored row for edit count d), appending
+ * the middle's runs to kinds/counts. At each d the same choice rule as the forward search is replayed
+ * over row d - 1 to learn which move the winning path made; the snake it then followed is the gap
+ * between its landing x and the move's end.
+ */
+function walkBack(rowAt, winD, winJ, oldLen, newLen, kinds, counts) {
   const segKinds = [];
   const segCounts = [];
-  let cx = rows[winD][winK + winD] - 1;
-  let ck = winK;
+  let cx = rowAt(winD)[winJ + 2] - 1;
+  let ck = winJ - winD;
   for (let d = winD; d >= 1; d--) {
-    const prev = rows[d - 1];
-    const remV = ck > -d ? prev[ck + d - 2] : 0;
-    const addV = ck < d ? prev[ck + d] : 0;
+    const prev = rowAt(d - 1);
+    const j = ck + d;
+    const remV = prev[j];
+    const addV = prev[j + 2];
     const canDel = remV !== 0 && remV - 1 < oldLen;
     const canIns = addV !== 0 && addV - 1 - (ck + 1) < newLen;
     const byDel = canDel ? remV - 1 : -2;
@@ -157,13 +160,161 @@ function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
   }
   for (let i = segKinds.length - 1; i >= 0; i--) {
     const kind = segKinds[i];
-    const lastKind = kinds[kinds.length - 1];
-    if (lastKind === kind) counts[counts.length - 1] += segCounts[i];
+    if (kinds[kinds.length - 1] === kind) counts[counts.length - 1] += segCounts[i];
     else {
       kinds.push(kind);
       counts.push(segCounts[i]);
     }
   }
+}
+
+/**
+ * The edit runs of the middle slices a[aLo, aHi) into b[bLo, bHi), appended to kinds/counts as
+ * (kind, count) pairs with consecutive equal kinds merged.
+ */
+function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
+  const oldLen = aHi - aLo;
+  const newLen = bHi - bLo;
+  const { row0, done, snake } = firstRow(a, aLo, oldLen, b, bLo, newLen);
+  if (done) {
+    if (snake > 0) {
+      kinds.push(KEEP);
+      counts.push(snake);
+    }
+    return;
+  }
+
+  // First attempt: keep every row, the search loop inline (it is the hot path of the whole program),
+  // two diagonals per iteration: the second diagonal's deletion parent is the first's insertion parent,
+  // so each prev-row value is read once and carried in a local. Abandon this attempt for the
+  // checkpointed mode if the search runs long.
+  const rows = [row0];
+  let winD = -1;
+  let winJ = -1;
+  for (let d = 1; d <= STORE_ALL_MAX_D; d++) {
+    const prev = rows[d - 1];
+    const cur = new Int32Array(2 * d + 5);
+    rows.push(cur);
+    const twoD = 2 * d;
+    const limIns = newLen - d + 2;
+    let won = false;
+    let j = 0;
+    let remV = prev[0];
+    for (; j + 2 <= twoD; j += 4) {
+      const addV = prev[j + 2];
+      let best = 0;
+      if (remV !== 0 && remV <= oldLen) best = remV + 1;
+      if (addV !== 0 && addV - j < limIns && addV > best) best = addV;
+      if (best !== 0) {
+        let nx = best - 1;
+        let ny = nx - j + d;
+        let ai = aLo + nx;
+        let bi = bLo + ny;
+        while (nx < oldLen && ny < newLen && a[ai] === b[bi]) {
+          nx++;
+          ny++;
+          ai++;
+          bi++;
+        }
+        cur[j + 2] = nx + 1;
+        if (nx >= oldLen && ny >= newLen) {
+          winD = d;
+          winJ = j;
+          won = true;
+          break;
+        }
+      }
+      const addV2 = prev[j + 4];
+      best = 0;
+      if (addV !== 0 && addV <= oldLen) best = addV + 1;
+      if (addV2 !== 0 && addV2 - (j + 2) < limIns && addV2 > best) best = addV2;
+      remV = addV2;
+      if (best !== 0) {
+        let nx = best - 1;
+        let ny = nx - (j + 2) + d;
+        let ai = aLo + nx;
+        let bi = bLo + ny;
+        while (nx < oldLen && ny < newLen && a[ai] === b[bi]) {
+          nx++;
+          ny++;
+          ai++;
+          bi++;
+        }
+        cur[j + 4] = nx + 1;
+        if (nx >= oldLen && ny >= newLen) {
+          winD = d;
+          winJ = j + 2;
+          won = true;
+          break;
+        }
+      }
+    }
+    if (!won && j <= twoD) {
+      const addV = prev[j + 2];
+      let best = 0;
+      if (remV !== 0 && remV <= oldLen) best = remV + 1;
+      if (addV !== 0 && addV - j < limIns && addV > best) best = addV;
+      if (best !== 0) {
+        let nx = best - 1;
+        let ny = nx - j + d;
+        let ai = aLo + nx;
+        let bi = bLo + ny;
+        while (nx < oldLen && ny < newLen && a[ai] === b[bi]) {
+          nx++;
+          ny++;
+          ai++;
+          bi++;
+        }
+        cur[j + 2] = nx + 1;
+        if (nx >= oldLen && ny >= newLen) {
+          winD = d;
+          winJ = j;
+          won = true;
+        }
+      }
+    }
+    if (won) break;
+  }
+  if (winD >= 0) {
+    walkBack((d) => rows[d], winD, winJ, oldLen, newLen, kinds, counts);
+    return;
+  }
+
+  // Checkpointed mode: one row in CHECKPOINT_EVERY, then each segment recomputed as the walk crosses it.
+  const checkpoints = new Map();
+  checkpoints.set(0, row0);
+  let prev = row0;
+  for (let d = 1; ; d++) {
+    const cur = new Int32Array(2 * d + 5);
+    winJ = forwardRow(a, aLo, oldLen, b, bLo, newLen, prev, d, cur);
+    if (d % CHECKPOINT_EVERY === 0) checkpoints.set(d, cur);
+    prev = cur;
+    if (winJ >= 0) {
+      winD = d;
+      checkpoints.set(d, cur);
+      break;
+    }
+  }
+  let segment = null; // { from, rows } covering (from, from + rows.length - 1]
+  const rowAt = (d) => {
+    const hit = checkpoints.get(d);
+    if (hit !== undefined) return hit;
+    if (segment === null || d <= segment.from || d > segment.from + segment.rows.length) {
+      const from = Math.floor((d - 1) / CHECKPOINT_EVERY) * CHECKPOINT_EVERY;
+      const segRows = [];
+      let p = checkpoints.get(from);
+      const upto = Math.min(from + CHECKPOINT_EVERY, winD);
+      for (let dd = from + 1; dd <= upto; dd++) {
+        const cur = new Int32Array(2 * dd + 5);
+        forwardRow(a, aLo, oldLen, b, bLo, newLen, p, dd, cur);
+        segRows.push(cur);
+        p = cur;
+      }
+      segment = { from, rows: segRows };
+    }
+    return segment.rows[d - segment.from - 1];
+  };
+  walkBack(rowAt, winD, winJ, oldLen, newLen, kinds, counts);
 }
 
 /** makefun-diff's patch of input.old into input.new, as one string. */
