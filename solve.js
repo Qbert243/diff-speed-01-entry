@@ -11,16 +11,19 @@
 //     most 6 kept lines apart sharing a hunk, deletions listed before insertions inside a run, and a line
 //     that ends its text without a newline written with one plus a "%" line after it.
 //
-// Where this implementation wins its time: lines are interned to small integers once (a Map), so every
-// equality the search asks about is an integer compare; the search runs on padded Int32Array rows (row d
-// holds diagonal k = j - d at slot j + 2, so both parents of a cell are the two reads prev[j] and
-// prev[j + 2] and the edge diagonals read padding zeros instead of branching); values are stored as x + 1
-// so a zero-filled row needs no initialisation pass and 0 reads as "no path"; the insertion candidate's
-// validity folds into one per-row constant (limIns); and the winning path is recovered by replaying the
-// same choice rule backwards over the stored rows, so no per-step objects are ever built. If a middle's
-// edit count ever grows past the point where keeping every row is reasonable (far outside this task's
-// generator regime), the search restarts in a checkpointed mode that stores one row in 64 and recomputes
-// each 64-row segment while walking back: same path, bounded memory.
+// Where this implementation wins its time: lines are interned to small integers once (an open-addressing
+// table whose hash samples a line's length and a few character positions, with full string compares
+// settling collisions), so every equality the search asks about is an integer compare; the search runs on
+// padded Int32Array rows (row d holds diagonal k = j - d at slot j + 2, so both parents of a cell are the
+// two reads prev[j] and prev[j + 2] and the edge diagonals read padding zeros instead of branching);
+// values are stored as x + 1 so a zero-filled row needs no initialisation pass and 0 reads as "no path";
+// the insertion candidate's validity folds into one per-row constant (limIns); the frontier rows come
+// from a module-level pool reused across calls, so the ~D rows a search needs are not allocated and
+// zero-filled fresh every time; and the winning path is recovered by replaying the same choice rule
+// backwards over the stored rows, so no per-step objects are ever built. If a middle's edit count ever
+// grows past the point where keeping every row is reasonable (far outside this task's generator regime),
+// the search restarts in a checkpointed mode that stores one row in 64 and recomputes each 64-row
+// segment while walking back: same path, bounded memory.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -48,19 +51,56 @@ function cut(text) {
  * Give every distinct line (across both texts) one integer id, so equality is an integer compare. A line
  * is its content plus its newline or the absence of one; only a text's last line can lack it, and that
  * line's id is the bitwise-not of its content's id, which no newline-carrying line can share.
+ *
+ * The table is an open-addressing hash table keyed by the line strings themselves, sized to at most half
+ * full. Its hash samples the length and up to six character positions (both ends, the middle, the
+ * quarters) instead of reading every character: collisions are always settled by a full string compare,
+ * so the sample only steers placement, never equality. This is several times faster than a Map here,
+ * whose per-line cost is dominated by hashing fresh split strings in full.
  */
 function internIds(cutA, cutB) {
-  const table = new Map();
+  const total = cutA.count + cutB.count;
+  let cap = 1024;
+  while (cap < total * 2) cap *= 2;
+  const keys = new Array(cap);
+  const vals = new Int32Array(cap);
+  const mask = cap - 1;
+  let size = 0;
   const fill = (cut) => {
     const ids = new Int32Array(cut.count);
     const parts = cut.parts;
     const lastBare = cut.bare ? cut.count - 1 : -1;
     for (let i = 0; i < cut.count; i++) {
       const s = parts[i];
-      let id = table.get(s);
-      if (id === undefined) {
-        id = table.size;
-        table.set(s, id);
+      const L = s.length;
+      let h = L | 0;
+      if (L > 0) {
+        h = Math.imul(h ^ s.charCodeAt(0), 0x01000193);
+        h = Math.imul(h ^ s.charCodeAt(L - 1), 0x01000193);
+        if (L > 2) {
+          h = Math.imul(h ^ s.charCodeAt(L >> 1), 0x01000193);
+          h = Math.imul(h ^ s.charCodeAt(1), 0x01000193);
+          if (L > 4) {
+            h = Math.imul(h ^ s.charCodeAt(L - 2), 0x01000193);
+            h = Math.imul(h ^ s.charCodeAt((L >> 2) + 1), 0x01000193);
+          }
+        }
+      }
+      let slot = h & mask;
+      let id;
+      for (;;) {
+        const k = keys[slot];
+        if (k === undefined) {
+          id = size++;
+          keys[slot] = s;
+          vals[slot] = id;
+          break;
+        }
+        if (k === s) {
+          id = vals[slot];
+          break;
+        }
+        slot = (slot + 1) & mask;
       }
       ids[i] = i === lastBare ? ~id : id;
     }
@@ -117,7 +157,7 @@ function firstRow(a, aLo, oldLen, b, bLo, newLen) {
   let x = 0;
   const minLen = oldLen < newLen ? oldLen : newLen;
   while (x < minLen && a[aLo + x] === b[bLo + x]) x++;
-  const row0 = new Int32Array(5);
+  const row0 = checkoutRow(0);
   row0[2] = x + 1;
   return { row0, done: x >= oldLen && x >= newLen, snake: x };
 }
@@ -168,6 +208,26 @@ function walkBack(rowAt, winD, winJ, oldLen, newLen, kinds, counts) {
   }
 }
 
+
+/** Rows of the store-all search are kept in a module-level pool and reused by later calls: allocating
+ * and zero-filling ~D rows per call is measurable work, and a diff driver calls run() once per case.
+ * A pooled row reads as all-zero outside the slots its own computation writes: cells write the even
+ * slots 2..2d+2 (dead cells write an explicit 0), the two tail padding slots are zeroed on checkout,
+ * and slots 0 and 1 are never written by any cell. */
+const rowPool = [];
+function checkoutRow(d) {
+  const need = 2 * d + 5;
+  let row = rowPool[d];
+  if (row === undefined) {
+    row = new Int32Array(need);
+    rowPool[d] = row;
+  } else {
+    row[need - 2] = 0;
+    row[need - 1] = 0;
+  }
+  return row;
+}
+
 /**
  * The edit runs of the middle slices a[aLo, aHi) into b[bLo, bHi), appended to kinds/counts as
  * (kind, count) pairs with consecutive equal kinds merged.
@@ -193,7 +253,7 @@ function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
   let winJ = -1;
   for (let d = 1; d <= STORE_ALL_MAX_D; d++) {
     const prev = rows[d - 1];
-    const cur = new Int32Array(2 * d + 5);
+    const cur = checkoutRow(d);
     rows.push(cur);
     const twoD = 2 * d;
     const limIns = newLen - d + 2;
@@ -223,7 +283,7 @@ function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
           won = true;
           break;
         }
-      }
+      } else cur[j + 2] = 0;
       const addV2 = prev[j + 4];
       best = 0;
       if (addV !== 0 && addV <= oldLen) best = addV + 1;
@@ -247,7 +307,7 @@ function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
           won = true;
           break;
         }
-      }
+      } else cur[j + 4] = 0;
     }
     if (!won && j <= twoD) {
       const addV = prev[j + 2];
@@ -271,7 +331,7 @@ function middleRuns(a, aLo, aHi, b, bLo, bHi, kinds, counts) {
           winJ = j;
           won = true;
         }
-      }
+      } else cur[j + 2] = 0;
     }
     if (won) break;
   }
